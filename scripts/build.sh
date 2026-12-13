@@ -291,6 +291,37 @@ resolve_ude_url() {
 	echo "$href"
 }
 
+# Büyük satıcı paketini (≈80MB) kesintiye dayanıklı indirir. UYAP/adalet sunucusu
+# aktarımı yarıda "Connection reset by peer" (curl 56) ile kesebiliyor; curl'ün
+# kendi --retry'ı bu hatayı GEÇİCİ saymaz ve hiç yeniden denemez. Burada her deneme
+# .part dosyasının kaldığı yerden (-C -) sürer; .part'ın hangi URL'ye ait olduğu
+# "$out.url"e damgalanır → komut yeniden çalıştırılınca da devam edilir, başka
+# sürümün yarım dosyası ise atılır. Sunucu aralık (Range) desteklemezse (curl 33)
+# ya da .part zaten tamsa (416 → curl 22) baştan indirilir.
+fetch_resumable() {
+	local url="$1" out="$2" tries="${UDE_DL_TRIES:-8}" i=1 rc
+	if [ -f "$out" ] && [ "$(cat "$out.url" 2>/dev/null)" != "$url" ]; then
+		rm -f "$out"
+	fi
+	printf '%s\n' "$url" > "$out.url"
+	while :; do
+		if [ -s "$out" ]; then
+			c_info "Kaldığı yerden sürüyor ($(du -h "$out" | cut -f1) indirilmişti; deneme $i/$tries)."
+		fi
+		rc=0
+		curl -fL --http1.1 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+			-C - -o "$out" "$url" || rc=$?
+		[ "$rc" -eq 0 ] && return 0
+		case "$rc" in
+			33|22) rm -f "$out" ;;  # Range desteklenmiyor / 416: baştan al
+		esac
+		[ "$i" -ge "$tries" ] && return "$rc"
+		c_warn "İndirme kesildi (curl $rc); $((i * 3)) sn sonra yeniden denenecek."
+		sleep $((i * 3))
+		i=$((i + 1))
+	done
+}
+
 download() {
 	c_info "Kaynak paket hazırlanıyor…"
 	mkdir -p "$DOWNLOADS" "$BUILD"
@@ -319,9 +350,10 @@ download() {
 		# Önce .part'a indir, zip bütünlüğünü doğrula, sonra taşı. Böylece HTTP/2 akış
 		# kesilmesi yarım bir dosya bırakırsa, sonraki çalıştırma onu "önbellek" sanıp
 		# bozuk zip ile devam etmez.
-		local tmp="$UDE_ZIP.part"; rm -f "$tmp"
-		curl -fL "${CURL_NET[@]}" -o "$tmp" "$UDE_URL" \
-			|| die "MAC paketi indirilemedi (ağ/sunucu hatası olabilir). Komutu tekrar çalıştırın."
+		local tmp="$UDE_ZIP.part"
+		fetch_resumable "$UDE_URL" "$tmp" \
+			|| die "MAC paketi indirilemedi (ağ/sunucu hatası olabilir). Komutu tekrar çalıştırın; indirme kaldığı yerden sürer."
+		rm -f "$tmp.url"
 		unzip -tq "$tmp" >/dev/null 2>&1 \
 			|| { rm -f "$tmp"; die "İndirilen paket bozuk (indirme yarıda kalmış olabilir). Komutu tekrar çalıştırın."; }
 		mv -f "$tmp" "$UDE_ZIP"
